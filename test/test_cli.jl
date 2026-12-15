@@ -1,7 +1,8 @@
 using Test
 using FFTW: FFTW
 using CoherentSearch
-using CoherentSearch: output_path, plot_stem, main, _plans!, Workspace, parse_cmdline
+using CoherentSearch: output_path, plot_stem, spectrum_path, main, _plans!, Workspace,
+                      parse_cmdline
 using Logging: with_logger, NullLogger
 
 # ---------------------------------------------------------------------------
@@ -253,5 +254,74 @@ end
             main(vcat(base, ["--outdir", od]))
         end
         @test isfile(joinpath(od, "solo.cohout"))
+    end
+end
+
+@testset "spectrum_path and --spectrum" begin
+    # Candidate file first; stdout falls back beside the input FFT.
+    @test spectrum_path("", joinpath("d", "x.fft")) == joinpath("d", "x.spectrum")
+    @test spectrum_path(joinpath("o", "a.cohout"), joinpath("d", "x.fft")) ==
+          joinpath("o", "a.spectrum")
+    @test spectrum_path(joinpath("o", "a.txt"), "x.fft") == joinpath("o", "a.txt.spectrum")
+
+    mktempdir() do dir
+        p, T = write_synthetic_fft(dir, "spec")
+        base = [p, "--noplot", "--noprogress", "--nowisdom", "--nharms", "8",
+                "--blocksize", "64", "--threshold", "0.0", "--ncands", "3",
+                "--lofreq", string(200 / T), "--hifreq", string(240 / T)]
+        plain = joinpath(dir, "plain.cohout")
+        with_logger(NullLogger()) do
+            main(vcat(base, ["-o", plain]))
+        end
+        with_logger(NullLogger()) do
+            main(vcat(base, ["-o", joinpath(dir, "with.cohout"), "--spectrum"]))
+        end
+        # Candidates must not move: the .cohout files are byte-identical.
+        @test read(plain) == read(joinpath(dir, "with.cohout"))
+        spath = joinpath(dir, "with.spectrum")
+        @test isfile(spath)
+        hdr = String(read(spath)[1:8192])
+        n = parse(Int, match(r"total=(\d+)", hdr).captures[1])
+        K = length(split(match(r"decimations=([0-9,]+)", hdr).captures[1], ","))
+        @test filesize(spath) == 8192 + K * n * 4
+
+        # Candidates on stdout: the spectrum lands beside the input FFT.
+        open(joinpath(dir, "out.txt"), "w") do io
+            with_logger(NullLogger()) do
+                redirect_stdout(io) do
+                    main(vcat(base, ["--spectrum"]))
+                end
+            end
+        end
+        @test isfile(joinpath(dir, "spec.spectrum"))
+
+        # Rejected before any CUDA load.
+        @test_throws ArgumentError main(vcat(base, ["--gpu", "--spectrum"]))
+    end
+end
+
+@testset "prep_observation.sh: syntax, help, and dry-run" begin
+    script = joinpath(@__DIR__, "..", "bin", "prep_observation.sh")
+    @test isfile(script)
+    @test success(`bash -n $script`)
+    @test success(pipeline(`bash $script --help`, stdout=devnull, stderr=devnull))
+
+    # A dry run must plan every step and write nothing.  The tools are stubbed
+    # so this needs no PRESTO installation.
+    mktempdir() do dir
+        raw = joinpath(dir, "OBS.fil")
+        write(raw, "not really a filterbank; --dry-run never reads it\n")
+        out = joinpath(dir, "out")
+        cmd = `bash $script --dry-run --no-bary --dm 30 --ncpus 1 -o $out $raw`
+        for (var, val) in ("RFIFIND" => "/bin/true", "PREPSUBBAND" => "/bin/true",
+                           "REALFFT" => "/bin/true", "REDNOISE" => "/bin/true",
+                           "ZAPBIRDS" => "/bin/true")
+            cmd = addenv(cmd, var => val)
+        end
+        txt = read(cmd, String)
+        @test occursin("rfifind", txt)
+        @test occursin("prepsubband", txt)
+        @test occursin("realfft", txt)
+        @test !ispath(out)
     end
 end

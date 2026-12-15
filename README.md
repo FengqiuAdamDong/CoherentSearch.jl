@@ -85,6 +85,7 @@ ext/
   CoherentSearchCUDAExt.jl  the GPU search (a weak dependency on CUDA.jl)
 bin/
   coherent_search.jl  command-line entry point (a shim onto src/cli.jl)
+  prep_observation.sh rfifind -> prepsubband -> realfft (+ rednoise/zap)
   toy_coherent_search.jl  the same search with every optimisation removed
   parallel_search.py  fill a machine: partition a file list over cores or GPUs
   plotting.jl         CairoMakie candidate-profile plotting (loaded on demand)
@@ -95,9 +96,67 @@ crossval/             Python-as-oracle accuracy + speed cross-validation
 compare/              head-to-head benchmark against riptide's rseek
 mc/                   the injection Monte Carlo: sensitivity vs. the other codes
 bench/                microbenchmarks and phase timings (its own environment)
+demod/                binary-pulsar demodulation: grid derivation, time-remap,
+                      full sweep (see demod/README.md); the in-memory chain
+                      lives in src/demod.jl, src/demodsearch.jl
 docs/                 design notes, the GPU log, and the measurement record
 sysimage/             optional PackageCompiler sysimage for production runs
 ```
+
+## Binary pulsar demodulation (`demod/`)
+
+An orbiting pulsar's spin period is stretched and squeezed by the line-of-sight
+Doppler, which destroys the phase coherence a coherent harmonic sum needs.
+`demod/` searches one observation for such a pulsar by **demodulating** — undoing
+— the orbit before searching: derive a grid of trial orbital/kinematic
+parameters, apply the exact time-remap at every grid point, then run the ordinary
+search on each result.
+
+`nsns_grid.py` derives the grid in one of three models:
+
+- **`ajs`** — an accel/jerk/snap cubic approximation of the orbit's LOS velocity;
+  general (eccentric, relativistic) but only exact if the cubic can track the
+  orbit within the phase budget;
+- **`circular`** — an exact pure-Keplerian circular-orbit grid in `(ω_b, x, A_T)`,
+  whose demod removes the whole Roemer track;
+- **`hybrid`** — circular below a break period and ajs at/above it. The break is
+  placed where the ajs model's per-period coverage collapses (it is non-monotonic,
+  dipping near `p_o ~ T_obs`), so each regime covers the orbits it is best at.
+
+The full derivation of the grid spacings, the phase-budget guarantee, the
+demodulation operator, and worked examples are in **`demod/README.md`**.
+
+A sweep can run entirely in memory, writing only the candidate files:
+
+```sh
+julia --project=. -t auto bin/coherent_search.jl OBS.dat \
+      --demod-grid GRID.csv --outdir OUT --threshold 6
+```
+
+`--demod-grid` loads the `.dat` once, then per grid point demodulates, FFTs,
+dereddens and searches in RAM — and `--demod-concurrency N` (default: one grid
+point per Julia thread) searches N points at once, each pinned to a slice of the
+threads, which beats letting one search use all of them by 1.43x at `-t 16`.
+Only the `.cohout` is written — the ~5 intermediate files per point that the
+shell pipeline writes (`.dat`, `.inf`, `.fft`, `_red.fft`, `_red.inf`) never
+exist, and a 220-point sweep no longer starts 220 Julia processes. It reuses
+every search option and writes only `<stem>_demod_..._red.cohout`, which the
+existing `combine_cohout.py` parses unchanged. Every search option applies as it
+would to an `.fft`; `-o`, `--plot` and `--plotstem` are rejected (they name one
+output each). PRESTO's `realfft` and `rednoise` are reproduced in-process byte
+for byte (for the FFT sizes real demodulations use), so the search reads exactly
+the amplitudes the on-disk chain would have given it. See `demod/README.md` §11.
+
+For a SLURM cluster, `demod/slurm_demod_sweep.sh` derives one hybrid grid
+(circular below `p_break`, ajs/Taylor above), splits it into user-sized batches,
+and submits one array element per batch — not one orbit per job. `BATCH_SIZE` is
+the number of grid rows per task. Each task runs the in-memory driver with
+`--demod-batch-size/--demod-batch-index/--demod-batch-total`, so large
+(`10^8`-row) grids are streamed one batch at a time. A dependent job combines the
+per-point `.cohout` files. See `demod/README.md` §9 ("SLURM batch runs").
+
+The file-based end-to-end driver remains `demod/run_nsns_sweep.sh`
+(`MODE=ajs|circular|hybrid`).
 
 ## Design notes
 
@@ -168,6 +227,9 @@ Nearly every non-obvious choice below follows from one of them.
   take). And because the analytic assumption fails *silently* and in the
   dangerous direction — a normalization error inflates every S/N — the search
   scores a few chunks both ways and warns when they disagree by more than 10%.
+  On an input already named `_red` (or produced by `--demod-grid`) the warning
+  says so explicitly: a moderate disagreement there is residual red noise or a
+  non-white spectrum, **not** evidence that `rednoise` was skipped.
 - Skipping the de-reddening step is not an option, and we measured that on our
   own default path: detection falls 76% → 1% across the knee range.
 
@@ -270,6 +332,46 @@ cands = search(ft, params; lofreq=0.1, hifreq=125, threshold=8)
 
 Each candidate reports its barycentric spin frequency, period (`1/f`), the S/N
 metric, and the number of harmonics summed in the detection.
+
+### Preparing raw data: `bin/prep_observation.sh`
+
+The search reads a PRESTO `.fft`. `bin/prep_observation.sh` builds one from raw
+filterbank/PSR FITS/subband data, on disk, so the FFT can be inspected and its
+Fourier bins masked before searching:
+
+```sh
+# rfifind -> prepsubband (barycentered) -> realfft, one .fft per DM
+bin/prep_observation.sh -o prep/ OBS.fil --dm 238.60,445.0 --ncpus 8
+
+# inspect the raw FFT, then build and zap the dereddened one
+explorefft prep/OBS_DM238.60.fft
+bin/prep_observation.sh -o prep/ OBS.fil --dm 238.60 --zapfile zaplist.txt
+
+# search the masked, normalized FFT
+julia --project=. -t auto bin/coherent_search.jl prep/OBS_DM238.60_red.fft
+```
+
+`--dm` accepts a comma/space-separated list; the script runs `prepsubband` once
+per DM so each one resumes independently. `--no-bary` skips barycentering
+(useful for simulations or a host without TEMPO/tempo2), `--mask FILE` applies
+an existing rfifind mask and skips rfifind, and `--rfifind-args` /
+`--prepsubband-args` forward anything else. Every step is skipped when its
+outputs already exist (including the zap, when the recorded zaplist hash still
+matches); `--force` rebuilds, and `--dry-run` prints the commands and the reuse
+decisions without writing.
+
+**Zap the `_red.fft`, after `rednoise`, never the raw `.fft`.** `rednoise`
+normalizes each bin by a running median of the raw spectrum, so zapping first
+would make it normalize against holes and rescale the surrounding bins. On the
+dereddened file, `zapbirds -zap` (PRESTO ≥ 6) replaces the zapped bins with
+noise, which preserves the unit-mean power the search's analytic noise scale
+assumes; do not pass `-constamp`. The raw `.fft` is never modified, so
+`_red.fft` is always reproducible from it, and a changed zaplist regenerates it
+before re-zapping. If you zero bins by hand instead, pass `--sigma measured`
+to the search.
+
+This is the on-disk counterpart to `--demod-grid`, which FFTs and dereddens in
+RAM and writes no `.fft`; see `demod/README.md` §11.
 
 ### Searching many files at once (and start-up cost)
 
@@ -450,7 +552,11 @@ Because that failure is silent and inflates S/N (a candidate list full of noise
 rather than an empty one), `search` **checks it**: three chunks spread across the
 band are scored both ways, and a disagreement over 10% produces a warning naming
 both numbers. It costs ~0.1% of the runtime. On an un-normalized input the check
-fires immediately — the raw test fixture is out by a factor of ~1000.
+fires immediately — the raw test fixture is out by a factor of ~1000. On a
+dereddened input the warning is worded differently, because PRESTO's `rednoise`
+flattens the running *median* power rather than every local mean: a ~10–20%
+disagreement at low frequency can simply be residual red noise, and
+`--sigma measured` is the appropriate response.
 
 ### Candidate de-duplication
 
@@ -488,6 +594,52 @@ recovered afterwards by refolding each reported candidate — see
 `measure_ducy`. This is exact, not an approximation: the noise scale σ
 multiplies every width's score equally and so cannot change which one
 wins, which is what lets the width be recovered from an isolated profile.
+
+### Per-trial power spectrum (`--spectrum`)
+
+`--spectrum` writes *every* trial's S/N — not just the ones above threshold — as
+a small power-spectrum file beside the candidates (`<stem>.spectrum`, or beside
+the input FFT when candidates go to stdout). It is one file: an 8192-byte ASCII
+header, then one little-endian `Float32` array per decimation rung in ascending
+`k`, each `total` values long and starting at `8192 + (i-1)*4*total`.
+
+Each array is a *homogeneous* statistic on that rung's own trial grid: rung `k`
+covers searched frequencies `[k*lofreq, k*hifreq]` with `f0 = k*r_lo/T` and
+`df = k*lodr/T`, and holds the peak boxcar matched-filter S/N `z` of each trial,
+the same quantity as the `.cohout` `'S/N'` column. The arrays are deliberately
+**not** aggregated across rungs: every `(phase, width)` score is `N(0,1)` in
+white noise, but the max over `2*nbins*widths` samples gives each rung its own
+false-alarm floor (measured at FAP=1e-4: 5.13 at `k=1`, 4.86 at `k=6`), so a max
+across sections would mix statistics. Any trial whose fundamental is at or past
+Nyquist is not scored — every harmonic row is zero-filled there — so it is
+`NaN`, in every section including `k=1`. With `--normalize`
+the file keeps the raw metric (one scale per rung) while `.cohout` reports the
+normalised `z`.
+
+The header carries the conversion to a whitened FFT power, which is what a
+spectrum plot needs. Coherent harmonic summing gives `sum_h |A_h|^2 = z^2/2`;
+spread equally over `H` harmonics, the mean whitened power per harmonic is
+`P_h = 1 + z^2/(2H)`, and for the fundamental alone `P = 1 + z^2/2` (power is
+`|amp|^2` at one-sided bin `b/T`, mean 1 in white noise). A bin at power `P`
+carries an excess S/N of `P-1`. The header tabulates:
+
+| z | 5 | 6 | 7 | 8 | 10 | 12 |
+|---|---|---|---|---|---|---|
+| P(H=1) | 13.5 | 19.0 | 25.5 | 33.0 | 51.0 | 73.0 |
+| P(H=60) | 1.21 | 1.30 | 1.41 | 1.53 | 1.83 | 2.20 |
+
+The cost is `4 bytes × rungs × trials` held in RAM while the search runs:
+~200 MB for the bench preset (`--preset bench`, 0.1–200 Hz, `T ≈ 2097 s`),
+~9.5 GB for a 26 ks observation over a full band — narrow the band on long
+observations (a warning fires above 1 GiB). `--spectrum` is CPU only; `--gpu`
+rejects it rather than silently omitting the file.
+
+Plot it with `python3 bin/plot_spectrum.py FILE.spectrum` (needs numpy and
+matplotlib; the search itself does not). The rungs share one frequency axis and
+one power scale, `P = 1 + z²/2`, with guides at S/N 5, 8, 10 and 12 from the same
+conversion; `--stack` gives one panel per rung, `--snr` plots `z` itself,
+`--log` makes the power axis logarithmic, and `--xlim` zooms. Large spectra are
+block-max decimated for display (`--max-points`), so narrow peaks survive.
 
 ### Candidate profile plots
 
@@ -920,6 +1072,7 @@ of your `.fft`; it does not fit a 4 GB card alongside a 1.29 GiB file).
 | `--sigma analytic` | required (the default). `--sigma measured` needs a device MAD and errors out |
 | `--normalize` | not supported yet; errors out |
 | `--metricstats` | not supported yet; errors out |
+| `--spectrum` | not supported yet; errors out (CPU only) |
 | everything else | as on the CPU |
 
 Each of these errors clearly rather than silently doing something different.
